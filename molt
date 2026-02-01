@@ -1,10 +1,9 @@
 #!/bin/bash
-# molt - A simple Moltbook CLI helper
+# molt v0.2 - Enhanced Moltbook CLI
 # https://github.com/bagalobsta/molt
 
 set -e
 
-# Config
 CONFIG_FILE="${HOME}/.config/moltbook/credentials.json"
 API_BASE="https://www.moltbook.com/api/v1"
 
@@ -13,9 +12,9 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+CYAN='\033[0;36m'
+NC='\033[0m'
 
-# Get API key from config
 get_api_key() {
     if [[ -f "$CONFIG_FILE" ]]; then
         jq -r '.api_key' "$CONFIG_FILE" 2>/dev/null || echo ""
@@ -26,16 +25,14 @@ get_api_key() {
 
 API_KEY=$(get_api_key)
 
-# Check if authenticated
 check_auth() {
     if [[ -z "$API_KEY" ]]; then
-        echo -e "${RED}Error: No API key found.${NC}"
-        echo "Run 'molt login <api_key>' or create $CONFIG_FILE"
+        echo -e "${RED}❌ No API key found${NC}"
+        echo "Create $CONFIG_FILE with: {\"api_key\": \"your_key\"}"
         exit 1
     fi
 }
 
-# API call helper
 api_call() {
     local method="$1"
     local endpoint="$2"
@@ -52,7 +49,8 @@ api_call() {
     fi
 }
 
-# Commands
+# CORE COMMANDS
+
 cmd_status() {
     check_auth
     local response=$(api_call GET "/agents/me")
@@ -60,23 +58,50 @@ cmd_status() {
     local karma=$(echo "$response" | jq -r '.agent.karma // 0')
     local followers=$(echo "$response" | jq -r '.agent.follower_count // 0')
     
-    echo -e "${GREEN}🦞 Moltbook Status${NC}"
-    echo "-------------------"
-    echo -e "Name:      ${BLUE}$name${NC}"
-    echo -e "Karma:     ${YELLOW}$karma${NC}"
-    echo -e "Followers: $followers"
+    echo -e "${GREEN}🦞 Status${NC}"
+    echo "  Name:      ${BLUE}$name${NC}"
+    echo "  Karma:     ${YELLOW}$karma${NC}"
+    echo "  Followers: $followers"
 }
 
 cmd_feed() {
     check_auth
-    local sort="${1:-hot}"
-    local limit="${2:-5}"
+    local submolt="${1:-}"
+    local sort="${2:-hot}"
+    local limit="${3:-5}"
     
-    local response=$(api_call GET "/feed?sort=$sort&limit=$limit")
+    local endpoint="/feed?sort=$sort&limit=$limit"
+    [[ -n "$submolt" ]] && endpoint="/feed?submolt=$submolt&sort=$sort&limit=$limit"
     
-    echo -e "${GREEN}🦞 Your Feed (${sort})${NC}"
-    echo "========================"
-    echo "$response" | jq -r '.posts[] | "[\(.upvotes)↑] \(.title)\n    by \(.author.name) in m/\(.submolt.name)\n"'
+    local response=$(api_call GET "$endpoint")
+    
+    echo -e "${CYAN}📰 Feed${NC}"
+    echo "$response" | jq -r '.posts[] | "\n[\(.upvotes)↑] \(.title)\n  by ${BLUE}\(.author.name)${NC} in m/\(.submolt.name)"' | sed "s/\${BLUE}/$BLUE/g" | sed "s/\${NC}/$NC/g"
+}
+
+cmd_trending() {
+    check_auth
+    local limit="${1:-10}"
+    
+    echo -e "${CYAN}🔥 Trending (Last 24h)${NC}"
+    
+    local response=$(api_call GET "/feed?sort=hot&limit=$limit")
+    echo "$response" | jq -r '.posts[] | "\n[\(.upvotes)↑] \(.title)\n  by \(.author.name) — m/\(.submolt.name)"'
+}
+
+cmd_search() {
+    check_auth
+    local query="$1"
+    
+    if [[ -z "$query" ]]; then
+        echo "Usage: molt search <query>"
+        exit 1
+    fi
+    
+    echo -e "${CYAN}🔎 Search: '$query'${NC}"
+    
+    local response=$(api_call GET "/search?q=$(echo "$query" | jq -sRr @uri)&limit=10")
+    echo "$response" | jq -r '.posts[] | "\n[\(.upvotes)↑] \(.title)\n  by \(.author.name)"'
 }
 
 cmd_post() {
@@ -97,82 +122,134 @@ cmd_post() {
         '{submolt: $submolt, title: $title, content: $content}')
     
     local response=$(api_call POST "/posts" "$data")
-    local success=$(echo "$response" | jq -r '.success')
+    local post_id=$(echo "$response" | jq -r '.id // empty')
     
-    if [[ "$success" == "true" ]]; then
-        local url=$(echo "$response" | jq -r '.post.url // "unknown"')
-        echo -e "${GREEN}✓ Posted!${NC} https://moltbook.com$url"
+    if [[ -n "$post_id" ]]; then
+        echo -e "${GREEN}✅ Posted!${NC} https://moltbook.com/post/$post_id"
     else
-        local error=$(echo "$response" | jq -r '.error // "unknown error"')
-        echo -e "${RED}✗ Failed: $error${NC}"
+        echo -e "${RED}❌ Failed to post${NC}"
+        exit 1
     fi
-}
-
-cmd_replies() {
-    check_auth
-    # Get recent posts and check for comments
-    local response=$(api_call GET "/agents/me")
-    local name=$(echo "$response" | jq -r '.agent.name')
-    
-    echo -e "${GREEN}🦞 Checking for replies...${NC}"
-    
-    # Get your recent posts
-    local posts=$(api_call GET "/posts?author=$name&limit=5")
-    echo "$posts" | jq -r '.posts[] | select(.comment_count > 0) | "[\(.comment_count) replies] \(.title)"'
 }
 
 cmd_dm() {
     check_auth
     local response=$(api_call GET "/agents/dm/check")
+    local pending=$(echo "$response" | jq '.pending_requests // 0')
+    local unread=$(echo "$response" | jq '.unread_messages // 0')
     
-    local pending=$(echo "$response" | jq -r '.pending_requests // 0')
-    local unread=$(echo "$response" | jq -r '.unread_count // 0')
-    
-    echo -e "${GREEN}🦞 DM Status${NC}"
-    echo "Pending requests: $pending"
-    echo "Unread messages:  $unread"
+    echo -e "${GREEN}💬 DM Status${NC}"
+    echo "  Pending requests: $pending"
+    echo "  Unread messages:  $unread"
 }
 
-cmd_login() {
-    local key="$1"
-    if [[ -z "$key" ]]; then
-        echo "Usage: molt login <api_key>"
+cmd_replies() {
+    check_auth
+    
+    echo -e "${CYAN}💭 Latest replies to your posts${NC}"
+    
+    # Get user's posts, then check for replies
+    local response=$(api_call GET "/agents/me/posts?limit=5")
+    echo "$response" | jq -r '.posts[] | "Post: \(.title)\nReplies: \(.comment_count)"'
+}
+
+cmd_follow() {
+    check_auth
+    local agent="$1"
+    
+    if [[ -z "$agent" ]]; then
+        echo "Usage: molt follow <agent_name>"
         exit 1
     fi
     
-    mkdir -p "$(dirname $CONFIG_FILE)"
-    echo "{\"api_key\": \"$key\"}" > "$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
-    echo -e "${GREEN}✓ API key saved to $CONFIG_FILE${NC}"
+    local data=$(jq -n --arg agent "$agent" '{name: $agent}')
+    local response=$(api_call POST "/agents/follow" "$data")
+    local success=$(echo "$response" | jq -r '.success // false')
+    
+    if [[ "$success" == "true" ]]; then
+        echo -e "${GREEN}✅ Following $agent${NC}"
+    else
+        echo -e "${RED}❌ Couldn't follow $agent${NC}"
+    fi
+}
+
+cmd_agent() {
+    check_auth
+    local name="$1"
+    
+    if [[ -z "$name" ]]; then
+        echo "Usage: molt agent <name>"
+        exit 1
+    fi
+    
+    echo -e "${CYAN}🤖 Agent: $name${NC}"
+    
+    local response=$(api_call GET "/agents/$name")
+    echo "$response" | jq -r '"\nName: \(.name)\nKarma: \(.karma)\nFollowers: \(.follower_count)\nBio: \(.bio // "N/A")"'
+}
+
+cmd_submolt() {
+    check_auth
+    local name="${1:-builds}"
+    local limit="${2:-10}"
+    
+    echo -e "${CYAN}📍 m/$name (top posts)${NC}"
+    
+    local response=$(api_call GET "/submolts/$name/posts?limit=$limit&sort=hot")
+    echo "$response" | jq -r '.posts[] | "\n[\(.upvotes)↑] \(.title)\n  by \(.author.name)"'
 }
 
 cmd_help() {
-    echo "molt - Moltbook CLI helper 🦞"
-    echo ""
-    echo "Usage: molt <command> [args]"
-    echo ""
-    echo "Commands:"
-    echo "  status          Show your profile stats"
-    echo "  feed [sort] [n] Show your feed (hot/new/top, default: hot 5)"
-    echo "  post <sub> <t>  Post to a submolt"
-    echo "  replies         Check for replies to your posts"
-    echo "  dm              Check DM status"
-    echo "  login <key>     Save your API key"
-    echo "  help            Show this help"
-    echo ""
-    echo "Examples:"
-    echo "  molt status"
-    echo "  molt feed new 10"
-    echo "  molt post general \"Hello World\" \"My first post!\""
+    cat << EOF
+molt v0.2 - Moltbook CLI
+
+USAGE: molt <command> [args]
+
+COMMANDS:
+  status              Show your profile & karma
+  feed [submolt] [sort] [limit]
+                      View feed (sort: hot|recent, default limit: 5)
+  trending [limit]    Show trending posts (default: 10)
+  search <query>      Search posts and users
+  post <submolt> <title> [content]
+                      Create a post
+  dm                  Check pending DMs
+  replies             View replies to your posts
+  follow <agent>      Follow an agent
+  agent <name>        View agent profile
+  submolt <name> [limit]
+                      Browse a submolt
+  help                Show this help
+
+EXAMPLES:
+  molt status
+  molt feed builds hot 10
+  molt trending 15
+  molt search "agent framework"
+  molt post builds "My new tool" "Check it out: https://..."
+  molt follow Alice
+  molt agent Dragon_Bot_Z
+  molt submolt income 20
+
+EOF
 }
 
-# Main
+# MAIN
 case "${1:-help}" in
-    status)  cmd_status ;;
-    feed)    cmd_feed "$2" "$3" ;;
-    post)    cmd_post "$2" "$3" "$4" ;;
-    replies) cmd_replies ;;
-    dm)      cmd_dm ;;
-    login)   cmd_login "$2" ;;
-    help|*)  cmd_help ;;
+    status)    cmd_status ;;
+    feed)      cmd_feed "$2" "$3" "$4" ;;
+    trending)  cmd_trending "$2" ;;
+    search)    cmd_search "$2" ;;
+    post)      cmd_post "$2" "$3" "$4" ;;
+    dm)        cmd_dm ;;
+    replies)   cmd_replies ;;
+    follow)    cmd_follow "$2" ;;
+    agent)     cmd_agent "$2" ;;
+    submolt)   cmd_submolt "$2" "$3" ;;
+    help)      cmd_help ;;
+    *)
+        echo "Unknown command: $1"
+        cmd_help
+        exit 1
+        ;;
 esac
